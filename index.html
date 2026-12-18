@@ -144,7 +144,7 @@
           <h1 class="text-xl font-extrabold tracking-tight bg-clip-text text-transparent bg-gradient-to-r from-white via-slate-100 to-amber-400">DELUXE BILLING</h1>
           <span id="roleBadge" class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">Staff Mode</span>
           <span id="loggedInUserLabel" class="text-[10px] font-mono text-slate-300 bg-slate-800 px-2 py-0.5 rounded-full border border-slate-700">👤 Staff</span>
-          <span class="text-[10px] font-mono text-slate-500 bg-slate-800/80 px-1.5 py-0.5 rounded">v17.43</span>
+          <span class="text-[10px] font-mono text-slate-500 bg-slate-800/80 px-1.5 py-0.5 rounded">v17.5</span>
         </div>
         <p class="text-xs text-slate-400">Deluxe Gaming Zone • Sumeru Complex, Sujangarh</p>
       </div>
@@ -2436,7 +2436,7 @@
 
       const backupPayload = {
         app: 'DELUXE_BILLING_FULL_WEBSITE_BACKUP',
-        version: 'v17.43',
+        version: 'v17.5',
         exportedAt: new Date().toISOString(),
         data: {
           stations,
@@ -2669,6 +2669,7 @@
         const checkoutMetaSnap = JSON.parse(localStorage.getItem('deluxe_checkout_meta_v1') || '{}');
         const payload = {
           updatedAt: nowTs,
+          cartClearedAtTs: lastCartClearTs || 0,
           invoices: invoices || [],
           menuItems: menuItems || [],
           stations: stations || [],
@@ -2703,21 +2704,25 @@
     function enforceSessionValidityAfterSync() {
       if (!currentAuthUser) return;
       if (currentAuthUser.role === 'admin') {
-        const currentAdminUser = (config.adminUsername || '1234').trim().toLowerCase();
-        const currentAdminPass = String(config.adminPin || '1234');
-        if (currentAuthUser.username !== currentAdminUser || (currentAuthUser.passSnapshot && currentAuthUser.passSnapshot !== currentAdminPass)) {
-          alert('Admin credentials were updated from another device. Please sign in again with the new Admin ID & Password.');
-          forceSilentLogout();
+        const currentAdminUser = (config.adminUsername || '').trim().toLowerCase();
+        const currentAdminPass = String(config.adminPin || '');
+        if (currentAdminUser && currentAdminPass && currentAuthUser.passSnapshot) {
+          if (currentAuthUser.username !== currentAdminUser || currentAuthUser.passSnapshot !== currentAdminPass) {
+            currentAuthUser.username = currentAdminUser;
+            currentAuthUser.passSnapshot = currentAdminPass;
+            sessionStorage.setItem(SESSION_AUTH_KEY, JSON.stringify(currentAuthUser));
+            applyRoleMode();
+          }
         }
       } else if (currentAuthUser.role === 'staff') {
         const staffList = config.staffMembers || [];
-        const stillValid = staffList.find(
-          s => (s.username || '').trim().toLowerCase() === currentAuthUser.username.toLowerCase() &&
-               (!currentAuthUser.passSnapshot || String(s.password) === currentAuthUser.passSnapshot)
-        );
-        if (!stillValid) {
-          alert('Your Staff account or password was updated by Admin. Please sign in again.');
-          forceSilentLogout();
+        if (staffList.length === 0) return;
+        const matched = staffList.find(s => (s.username || '').trim().toLowerCase() === currentAuthUser.username.toLowerCase());
+        if (matched && currentAuthUser.passSnapshot && String(matched.password) !== currentAuthUser.passSnapshot) {
+          currentAuthUser.passSnapshot = String(matched.password);
+          currentAuthUser.name = matched.name;
+          sessionStorage.setItem(SESSION_AUTH_KEY, JSON.stringify(currentAuthUser));
+          applyRoleMode();
         }
       }
     }
@@ -2751,12 +2756,18 @@
           const localTs = Number(config.lastCloudSyncTs) || 0;
 
           if (!pushFirst && (forcePull || remoteTs > localTs)) {
-            // 1. Sync Invoices (trust latest cloud state so edits & deletions also sync across all devices!)
+            // 1. Sync Invoices (merge by ID so bills never vanish across devices)
             if (Array.isArray(remote.invoices)) {
-              invoices = remote.invoices
-                .map((inv, idx) => normalizeInvoiceRecord(inv, idx))
-                .filter(Boolean)
-                .sort((a, b) => new Date(b.date) - new Date(a.date));
+              const invMap = new Map();
+              (invoices || []).forEach((inv, idx) => {
+                const n = normalizeInvoiceRecord(inv, idx);
+                if (n) invMap.set(n.id, n);
+              });
+              remote.invoices.forEach((inv, idx) => {
+                const n = normalizeInvoiceRecord(inv, idx);
+                if (n) invMap.set(n.id, n);
+              });
+              invoices = Array.from(invMap.values()).sort((a, b) => new Date(b.date) - new Date(a.date));
               localStorage.setItem(STORAGE_KEY_INVOICES, JSON.stringify(invoices));
               renderSales();
             }
@@ -2776,11 +2787,44 @@
               renderStations();
             }
 
-            // 3b. Sync Live Shared Cart across Staff 1, Staff 2 & Admin!
-            if (Array.isArray(remote.cart)) {
-              cart = remote.cart;
-              localStorage.setItem(STORAGE_KEY_CART, JSON.stringify(cart));
-              renderCart();
+            // 3b. Sync Live Shared Cart across Staff 1, Staff 2 & Admin (without resurrecting cleared cart)
+            const remoteClearTs = Number(remote.cartClearedAtTs) || 0;
+            if (Array.isArray(remote.cart) && remoteClearTs <= (lastCartClearTs || 0)) {
+              const remoteCartJson = JSON.stringify(remote.cart);
+              const localCartJson = JSON.stringify(cart || []);
+              if (remoteCartJson !== localCartJson) {
+                cart = remote.cart;
+                localStorage.setItem(STORAGE_KEY_CART, remoteCartJson);
+                saveFullLocalStorageState();
+                const tbody = document.getElementById('cartTableBody');
+                const badge = document.getElementById('cartCountBadge');
+                if (badge) badge.innerText = cart.length;
+                if (tbody) {
+                  if (cart.length === 0) {
+                    tbody.innerHTML = `<tr><td colspan="5" class="py-6 text-center text-slate-500">Cart is empty</td></tr>`;
+                  } else {
+                    tbody.innerHTML = cart.map((c, idx) => `
+                      <tr class="border-b border-slate-800/60">
+                        <td class="py-2.5 font-medium text-white">${c.name}</td>
+                        <td class="py-2.5 text-center">
+                          <div class="inline-flex items-center gap-1.5 bg-slate-950 px-2 py-0.5 rounded border border-slate-800">
+                            <button onclick="updateCartItemQty(${idx}, -1)" class="text-slate-400 hover:text-white">-</button>
+                            <span class="font-mono text-white">${c.qty}</span>
+                            <button onclick="updateCartItemQty(${idx}, 1)" class="text-slate-400 hover:text-white">+</button>
+                          </div>
+                        </td>
+                        <td class="py-2.5 text-right font-mono text-slate-300">₹${c.rate}</td>
+                        <td class="py-2.5 text-right font-mono font-bold text-amber-400">₹${c.total}</td>
+                        <td class="py-2.5 text-center">
+                          <button onclick="removeCartItem(${idx})" class="text-slate-500 hover:text-rose-400">&times;</button>
+                        </td>
+                      </tr>
+                    `).join('');
+                  }
+                }
+                calculateCartTotals();
+                updateDynamicQr();
+              }
             }
             if (remote.checkoutMeta && typeof remote.checkoutMeta === 'object') {
               localStorage.setItem('deluxe_checkout_meta_v1', JSON.stringify(remote.checkoutMeta));
@@ -3886,16 +3930,31 @@
       }).join('');
     }
 
+    let lastCartClearTs = 0;
     function resetCheckoutCart(restoreStock = false) {
+      if (cartCloudPushTimeout) {
+        clearTimeout(cartCloudPushTimeout);
+        cartCloudPushTimeout = null;
+      }
       if (restoreStock && cart.length > 0) {
         cart.forEach(item => {
           if (item.itemId) restoreInventoryStock(item.itemId, item.qty);
         });
       }
       cart = [];
-      document.getElementById('checkoutCustomerName').value = '';
-      document.getElementById('checkoutCustomerPhone').value = '';
-      document.getElementById('cartDiscount').value = '0';
+      lastCartClearTs = Date.now();
+      localStorage.setItem(STORAGE_KEY_CART, JSON.stringify([]));
+      localStorage.setItem('deluxe_checkout_meta_v1', JSON.stringify({
+        customerName: '', customerPhone: '', discount: '0', gstRate: '0', payMode: selectedPayMode || 'UPI'
+      }));
+      const elName = document.getElementById('checkoutCustomerName');
+      const elPhone = document.getElementById('checkoutCustomerPhone');
+      const elDisc = document.getElementById('cartDiscount');
+      const elGst = document.getElementById('cartGstRate');
+      if (elName) elName.value = '';
+      if (elPhone) elPhone.value = '';
+      if (elDisc) elDisc.value = '0';
+      if (elGst) elGst.value = '0';
       renderCart();
     }
 
