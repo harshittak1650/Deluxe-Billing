@@ -144,7 +144,7 @@
           <h1 class="text-xl font-extrabold tracking-tight bg-clip-text text-transparent bg-gradient-to-r from-white via-slate-100 to-amber-400">DELUXE BILLING</h1>
           <span id="roleBadge" class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">Staff Mode</span>
           <span id="loggedInUserLabel" class="text-[10px] font-mono text-slate-300 bg-slate-800 px-2 py-0.5 rounded-full border border-slate-700">👤 Staff</span>
-          <span class="text-[10px] font-mono text-slate-500 bg-slate-800/80 px-1.5 py-0.5 rounded">v17.3</span>
+          <span class="text-[10px] font-mono text-slate-500 bg-slate-800/80 px-1.5 py-0.5 rounded">v17.43</span>
         </div>
         <p class="text-xs text-slate-400">Deluxe Gaming Zone • Sumeru Complex, Sujangarh</p>
       </div>
@@ -1570,10 +1570,8 @@
       lastBackupTime: null
     };
 
-    if (!config.v164AdminIdPinResetDone) {
-      config.adminUsername = '1234';
-      config.adminPin = '1234';
-      config.v164AdminIdPinResetDone = true;
+    if (!config.v1742PreserveAuthDone) {
+      config.v1742PreserveAuthDone = true;
       localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(config));
     }
     if (!config.adminUsername) config.adminUsername = '1234';
@@ -1712,7 +1710,7 @@
       checkUrlForAutoCloudConnect();
       updateCloudSyncStatusUI();
       startCloudSyncPolling();
-      if (config.firebaseDbUrl && config.syncRoomCode) syncNowWithCloud(false);
+      if (config.firebaseDbUrl && config.syncRoomCode) syncNowWithCloud(false, true);
       lucide.createIcons();
       updateClock();
       setInterval(updateClock, 1000);
@@ -2438,7 +2436,7 @@
 
       const backupPayload = {
         app: 'DELUXE_BILLING_FULL_WEBSITE_BACKUP',
-        version: 'v17.3',
+        version: 'v17.43',
         exportedAt: new Date().toISOString(),
         data: {
           stations,
@@ -2813,6 +2811,8 @@
               if (sm.adminPin) config.adminPin = sm.adminPin;
               if (Array.isArray(sm.staffMembers) && sm.staffMembers.length > 0) {
                 config.staffMembers = sm.staffMembers;
+              } else if (!Array.isArray(config.staffMembers) || config.staffMembers.length === 0) {
+                config.staffMembers = [{ id: 'stf_1', name: 'Counter Staff', username: 'staff', password: '1234' }];
               }
 
               // Refresh UI fields & QR code with updated Payment/UPI settings
@@ -4376,10 +4376,27 @@
     function deleteInvoiceEntry(invId) {
       if (!isAdmin) return alert('Only Admin can delete bills. Staff can only create or edit bills.');
       if (!confirm(`Are you sure you want to permanently delete Invoice #${invId}?`)) return;
+      const targetInv = (invoices || []).find(i => i && String(i.id) === String(invId));
+      if (targetInv && Array.isArray(targetInv.items)) {
+        targetInv.items.forEach(item => {
+          const qty = Math.max(1, parseInt(item.qty, 10) || 1);
+          if (item.itemId) {
+            restoreInventoryStock(item.itemId, qty);
+          } else if (item.name) {
+            const cleanName = String(item.name).trim().toLowerCase();
+            const matched = (menuItems || []).find(m => String(m.name || '').trim().toLowerCase() === cleanName);
+            if (matched) {
+              restoreInventoryStock(matched.id, qty);
+            }
+          }
+        });
+      }
       invoices = invoices.filter(i => i && String(i.id) !== String(invId));
       localStorage.setItem(STORAGE_KEY_INVOICES, JSON.stringify(invoices));
       pushLocalStateToCloud();
       renderSales();
+      renderMenuItems();
+      renderQuickCheckoutCafePads();
       calculateStorageUsage();
     }
 
