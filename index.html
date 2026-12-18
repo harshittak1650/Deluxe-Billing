@@ -144,7 +144,7 @@
           <h1 class="text-xl font-extrabold tracking-tight bg-clip-text text-transparent bg-gradient-to-r from-white via-slate-100 to-amber-400">DELUXE BILLING</h1>
           <span id="roleBadge" class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">Staff Mode</span>
           <span id="loggedInUserLabel" class="text-[10px] font-mono text-slate-300 bg-slate-800 px-2 py-0.5 rounded-full border border-slate-700">👤 Staff</span>
-          <span class="text-[10px] font-mono text-slate-500 bg-slate-800/80 px-1.5 py-0.5 rounded">v17.5</span>
+          <span class="text-[10px] font-mono text-slate-500 bg-slate-800/80 px-1.5 py-0.5 rounded">v18.0</span>
         </div>
         <p class="text-xs text-slate-400">Deluxe Gaming Zone • Sumeru Complex, Sujangarh</p>
       </div>
@@ -2436,7 +2436,7 @@
 
       const backupPayload = {
         app: 'DELUXE_BILLING_FULL_WEBSITE_BACKUP',
-        version: 'v17.5',
+        version: 'v18.0',
         exportedAt: new Date().toISOString(),
         data: {
           stations,
@@ -2660,6 +2660,7 @@
     // Full Real-Time Cloud Sync Engine (Syncs Bills, Stock, Stations, Rates, Payment/UPI Settings & Auth Credentials)
     async function pushLocalStateToCloud() {
       if (!config.firebaseDbUrl || !config.syncRoomCode) return;
+      isPushingToCloud = true;
       try {
         const nowTs = Date.now();
         config.lastCloudSyncTs = nowTs;
@@ -2670,6 +2671,9 @@
         const payload = {
           updatedAt: nowTs,
           cartClearedAtTs: lastCartClearTs || 0,
+          cartVersion: localCartVersion || 0,
+          stockVersion: localStockVersion || 0,
+          invoicesVersion: localInvoicesVersion || 0,
           invoices: invoices || [],
           menuItems: menuItems || [],
           stations: stations || [],
@@ -2698,6 +2702,9 @@
         }
       } catch (err) {
         console.warn('Cloud push error:', err);
+      } finally {
+        isPushingToCloud = false;
+        lastLocalPushFinishedAt = Date.now();
       }
     }
 
@@ -2741,7 +2748,8 @@
     }
 
     async function syncNowWithCloud(pushFirst = false, forcePull = false) {
-      if (!config.firebaseDbUrl || !config.syncRoomCode || isSyncingNow) return;
+      if (!config.firebaseDbUrl || !config.syncRoomCode || isSyncingNow || isPushingToCloud) return;
+      if (!forcePull && (Date.now() - lastLocalPushFinishedAt) < 1500) return;
       isSyncingNow = true;
       try {
         const endpoint = `${config.firebaseDbUrl}/deluxe_pos/${config.syncRoomCode}.json`;
@@ -2772,12 +2780,21 @@
               renderSales();
             }
 
-            // 2. Sync Stock & Cafe Items (including stock deductions, price updates, new items, and deletions!)
-            if (Array.isArray(remote.menuItems)) {
-              menuItems = remote.menuItems;
-              localStorage.setItem(STORAGE_KEY_ITEMS, JSON.stringify(menuItems));
-              renderMenuItems();
-              renderQuickCheckoutCafePads();
+            // 2. Sync Stock & Cafe Items (version-guarded so local edits don't bounce)
+            const remoteStockVer = Number(remote.stockVersion) || 0;
+            if (Array.isArray(remote.menuItems) && (forcePull || remoteStockVer >= (localStockVersion || 0))) {
+              const remJson = JSON.stringify(remote.menuItems);
+              const locJson = JSON.stringify(menuItems || []);
+              if (remJson !== locJson) {
+                menuItems = remote.menuItems;
+                localStorage.setItem(STORAGE_KEY_ITEMS, remJson);
+                if (remoteStockVer > localStockVersion) {
+                  localStockVersion = remoteStockVer;
+                  localStorage.setItem('deluxe_stock_ver_v1', String(localStockVersion));
+                }
+                renderMenuItems();
+                renderQuickCheckoutCafePads();
+              }
             }
 
             // 3. Sync Gaming Stations / Pods (active timers, player mode, customer names, snacks!)
@@ -2789,7 +2806,8 @@
 
             // 3b. Sync Live Shared Cart across Staff 1, Staff 2 & Admin (without resurrecting cleared cart)
             const remoteClearTs = Number(remote.cartClearedAtTs) || 0;
-            if (Array.isArray(remote.cart) && remoteClearTs <= (lastCartClearTs || 0)) {
+            const remoteCartVer = Number(remote.cartVersion) || 0;
+            if (Array.isArray(remote.cart) && remoteClearTs <= (lastCartClearTs || 0) && (forcePull || remoteCartVer >= (localCartVersion || 0))) {
               const remoteCartJson = JSON.stringify(remote.cart);
               const localCartJson = JSON.stringify(cart || []);
               if (remoteCartJson !== localCartJson) {
@@ -3123,6 +3141,7 @@
       const item = menuItems.find(i => i.id === id);
       if (!item) return;
       item.stock = Math.max(0, (item.stock || 0) + delta);
+      bumpStockVersion();
       localStorage.setItem(STORAGE_KEY_ITEMS, JSON.stringify(menuItems));
       pushLocalStateToCloud();
       renderMenuItems();
@@ -3131,6 +3150,7 @@
     function deleteMenuItem(id) {
       if (!confirm('Remove this item from stock?')) return;
       menuItems = menuItems.filter(i => i.id !== id);
+      bumpStockVersion();
       localStorage.setItem(STORAGE_KEY_ITEMS, JSON.stringify(menuItems));
       pushLocalStateToCloud();
       renderMenuItems();
@@ -3147,6 +3167,7 @@
       }
 
       item.stock = currentStock - qty;
+      bumpStockVersion();
       localStorage.setItem(STORAGE_KEY_ITEMS, JSON.stringify(menuItems));
       pushLocalStateToCloud();
       renderMenuItems();
@@ -3155,9 +3176,12 @@
 
     function restoreInventoryStock(itemId, qty = 1) {
       if (!itemId) return;
+      const safeQty = Math.max(0, parseInt(qty, 10) || 0);
+      if (safeQty === 0) return;
       const item = menuItems.find(i => i.id === itemId);
       if (!item) return;
-      item.stock = (item.stock || 0) + qty;
+      item.stock = Math.max(0, (parseInt(item.stock, 10) || 0) + safeQty);
+      bumpStockVersion();
       localStorage.setItem(STORAGE_KEY_ITEMS, JSON.stringify(menuItems));
       pushLocalStateToCloud();
       renderMenuItems();
@@ -3878,6 +3902,7 @@
     }
 
     function addQuickConsolePadToCart(minutes) {
+      bumpCartVersion();
       const rateTable = OFFICIAL_RATES[quickSelectedConsole] || OFFICIAL_RATES['PS5'];
       const modeRates = (quickSelectedConsole === 'G29' || quickSelectedConsole === 'GTA6') ? rateTable.single : (rateTable[quickSelectedMode] || rateTable.single);
       const price = modeRates[minutes] || 0;
@@ -3931,6 +3956,24 @@
     }
 
     let lastCartClearTs = 0;
+    let localCartVersion = parseInt(localStorage.getItem('deluxe_cart_ver_v1') || '0', 10) || 0;
+    let localStockVersion = parseInt(localStorage.getItem('deluxe_stock_ver_v1') || '0', 10) || 0;
+    let localInvoicesVersion = parseInt(localStorage.getItem('deluxe_inv_ver_v1') || '0', 10) || 0;
+    let isPushingToCloud = false;
+    let lastLocalPushFinishedAt = 0;
+
+    function bumpCartVersion() {
+      localCartVersion += 1;
+      localStorage.setItem('deluxe_cart_ver_v1', String(localCartVersion));
+    }
+    function bumpStockVersion() {
+      localStockVersion += 1;
+      localStorage.setItem('deluxe_stock_ver_v1', String(localStockVersion));
+    }
+    function bumpInvoicesVersion() {
+      localInvoicesVersion += 1;
+      localStorage.setItem('deluxe_inv_ver_v1', String(localInvoicesVersion));
+    }
     function resetCheckoutCart(restoreStock = false) {
       if (cartCloudPushTimeout) {
         clearTimeout(cartCloudPushTimeout);
@@ -3943,6 +3986,7 @@
       }
       cart = [];
       lastCartClearTs = Date.now();
+      bumpCartVersion();
       localStorage.setItem(STORAGE_KEY_CART, JSON.stringify([]));
       localStorage.setItem('deluxe_checkout_meta_v1', JSON.stringify({
         customerName: '', customerPhone: '', discount: '0', gstRate: '0', payMode: selectedPayMode || 'UPI'
@@ -3959,6 +4003,7 @@
     }
 
     function addCustomFeeToCart() {
+      bumpCartVersion();
       const name = document.getElementById('customFeeName').value.trim();
       const amount = parseFloat(document.getElementById('customFeeAmount').value) || 0;
       if (!name || amount <= 0) return alert('Enter fee name and valid amount');
@@ -3997,6 +4042,7 @@
     }
 
     function removeCartItem(index) {
+      bumpCartVersion();
       const item = cart[index];
       if (item && item.itemId) {
         restoreInventoryStock(item.itemId, item.qty);
@@ -4297,6 +4343,7 @@
       };
 
       invoices.unshift(invoiceRecord);
+      bumpInvoicesVersion();
       localStorage.setItem(STORAGE_KEY_INVOICES, JSON.stringify(invoices));
 
       resetCheckoutCart(false);
@@ -4451,6 +4498,7 @@
         });
       }
       invoices = invoices.filter(i => i && String(i.id) !== String(invId));
+      bumpInvoicesVersion();
       localStorage.setItem(STORAGE_KEY_INVOICES, JSON.stringify(invoices));
       pushLocalStateToCloud();
       renderSales();
