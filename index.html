@@ -144,7 +144,7 @@
           <h1 class="text-xl font-extrabold tracking-tight bg-clip-text text-transparent bg-gradient-to-r from-white via-slate-100 to-amber-400">DELUXE BILLING</h1>
           <span id="roleBadge" class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">Staff Mode</span>
           <span id="loggedInUserLabel" class="text-[10px] font-mono text-slate-300 bg-slate-800 px-2 py-0.5 rounded-full border border-slate-700">👤 Staff</span>
-          <span class="text-[10px] font-mono text-slate-500 bg-slate-800/80 px-1.5 py-0.5 rounded">v17.2</span>
+          <span class="text-[10px] font-mono text-slate-500 bg-slate-800/80 px-1.5 py-0.5 rounded">v17.3</span>
         </div>
         <p class="text-xs text-slate-400">Deluxe Gaming Zone • Sumeru Complex, Sujangarh</p>
       </div>
@@ -1274,7 +1274,7 @@
       </div>
 
       <div class="flex justify-between gap-2 pt-2 border-t border-slate-800">
-        <button onclick="deleteInvoiceFromModal()" class="px-3.5 py-1.5 rounded-lg text-xs bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/20 font-bold flex items-center gap-1">
+        <button onclick="deleteInvoiceFromModal()" class="admin-only hidden px-3.5 py-1.5 rounded-lg text-xs bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/20 font-bold flex items-center gap-1">
           <i data-lucide="trash-2" class="w-3.5 h-3.5"></i> Delete Invoice
         </button>
         <div class="flex gap-2">
@@ -2438,7 +2438,7 @@
 
       const backupPayload = {
         app: 'DELUXE_BILLING_FULL_WEBSITE_BACKUP',
-        version: 'v17.2',
+        version: 'v17.3',
         exportedAt: new Date().toISOString(),
         data: {
           stations,
@@ -2668,11 +2668,14 @@
         localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(config));
 
         const endpoint = `${config.firebaseDbUrl}/deluxe_pos/${config.syncRoomCode}.json`;
+        const checkoutMetaSnap = JSON.parse(localStorage.getItem('deluxe_checkout_meta_v1') || '{}');
         const payload = {
           updatedAt: nowTs,
           invoices: invoices || [],
           menuItems: menuItems || [],
           stations: stations || [],
+          cart: cart || [],
+          checkoutMeta: checkoutMetaSnap,
           rateState: rateState,
           shopMeta: {
             shopName: config.shopName,
@@ -2773,6 +2776,17 @@
               stations = remote.stations;
               localStorage.setItem(STORAGE_KEY_STATIONS, JSON.stringify(stations));
               renderStations();
+            }
+
+            // 3b. Sync Live Shared Cart across Staff 1, Staff 2 & Admin!
+            if (Array.isArray(remote.cart)) {
+              cart = remote.cart;
+              localStorage.setItem(STORAGE_KEY_CART, JSON.stringify(cart));
+              renderCart();
+            }
+            if (remote.checkoutMeta && typeof remote.checkoutMeta === 'object') {
+              localStorage.setItem('deluxe_checkout_meta_v1', JSON.stringify(remote.checkoutMeta));
+              restoreCheckoutMetaFromLocalStorage();
             }
 
             // 4. Sync Rate Card (Regular & Sunday/Offer rates + PDF)
@@ -4001,8 +4015,16 @@
       } catch (e) {}
     }
 
+    let cartCloudPushTimeout = null;
+    function scheduleCartCloudPush() {
+      if (!config.firebaseDbUrl || !config.syncRoomCode) return;
+      if (cartCloudPushTimeout) clearTimeout(cartCloudPushTimeout);
+      cartCloudPushTimeout = setTimeout(() => { pushLocalStateToCloud(); }, 700);
+    }
+
     function renderCart() {
       saveFullLocalStorageState();
+      if (typeof scheduleCartCloudPush === 'function') scheduleCartCloudPush();
       const tbody = document.getElementById('cartTableBody');
       document.getElementById('cartCountBadge').innerText = cart.length;
 
@@ -4352,6 +4374,7 @@
     }
 
     function deleteInvoiceEntry(invId) {
+      if (!isAdmin) return alert('Only Admin can delete bills. Staff can only create or edit bills.');
       if (!confirm(`Are you sure you want to permanently delete Invoice #${invId}?`)) return;
       invoices = invoices.filter(i => i && String(i.id) !== String(invId));
       localStorage.setItem(STORAGE_KEY_INVOICES, JSON.stringify(invoices));
@@ -4481,9 +4504,11 @@
                 <button onclick="triggerThermalPrint(invoices.find(i=>i.id==='${inv.id}'))" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300" title="Reprint Thermal Receipt">
                   Print
                 </button>
-                <button onclick="deleteInvoiceEntry('${inv.id}')" class="p-1 rounded text-slate-500 hover:text-rose-400 hover:bg-rose-500/10" title="Delete Entry">
-                  <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-                </button>
+                ${isAdmin ? `
+                  <button onclick="deleteInvoiceEntry('${inv.id}')" class="p-1 rounded text-slate-500 hover:text-rose-400 hover:bg-rose-500/10" title="Delete Entry (Admin Only)">
+                    <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                  </button>
+                ` : ''}
               </div>
             </td>
           </tr>
